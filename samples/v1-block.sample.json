@@ -1,0 +1,7 @@
+{
+  "format": "CQB1",
+  "generator": "go run ./cmd/cqfixture",
+  "plaintext": "representative contentquilt v1 block\n",
+  "block_id": "24c5bf3adaa86f90b29b8972a5e904dfd62e528b3315caecb706326e41550954",
+  "encoded_base64": "Q1FCMQAAAAAAAAAlpKqyQ3JlcHJlc2VudGF0aXZlIGNvbnRlbnRxdWlsdCB2MSBibG9jawo="
+}
