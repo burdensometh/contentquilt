@@ -9,6 +9,7 @@ go run ./cmd/contentquilt put -repo /tmp/cq -key alpha -input sample.bin
 go run ./cmd/contentquilt stat -repo /tmp/cq -key alpha
 go run ./cmd/contentquilt get -repo /tmp/cq -key alpha -output restored.bin
 go run ./cmd/contentquilt pack -repo /tmp/cq -name backup-1
+go run ./cmd/contentquilt migrate -repo /tmp/cq
 go run ./cmd/contentquilt gc -repo /tmp/cq
 ```
 
@@ -28,9 +29,13 @@ go run ./cmd/contentquilt gc -repo /tmp/cq
 
 ## 持久格式
 
-块 ID 始终是明文字节的 SHA-256，与压缩方式和物理位置无关。CQB2 块头记录版本、codec、明文长度、存储长度、存储 CRC 与块 ID；解码先验证头与存储 CRC，再解压并验证明文长度和身份。CQB1 的真实历史 writer/reader 保留在 `blockstore/legacy.go`，样本由它生成，不由手写 JSON 冒充。
+块 ID 始终是明文字节的 SHA-256，与压缩方式和物理位置无关。新块写 CQB3：块头记录版本、codec、明文长度、存储长度、存储 CRC、头校验和与块 ID；解码先验证头校验和与存储 CRC，再解压并验证明文长度和身份。CQB1（`blockstore/legacy.go` 中真实历史 writer/reader 生成）与 CQB2 物料仍按各自明文身份读取，不会因为升级而失去可读性。
 
-对象清单保存 chunk profile、profile ID、连续块序、前代和根摘要。current pointer 只决定新 reader 打开的代，不改变旧代清单。pack 索引可从 pack 字节扫描重建；重复 ID 若物理记录范围冲突会拒绝重建。
+`migrate` 只把 loose block 的封装改写为 CQB3：校验原记录后，仅替换头部，保留下来的存储字节、存储 CRC、块 ID 完全不变，对象清单、对象代、current pointer、引用账和已发布字节都不变。迁移逐块进行，中断后再次运行会跳过已是 CQB3 的块并继续处理剩余块；未知编码不会被静默改写。
+
+对象清单保存 chunk profile、profile ID、连续块序、前代和根摘要。current pointer 只决定新 reader 打开的代，不改变旧代清单。pack 索引保留每条记录的块版本；索引可从 pack 字节按每条记录的真实边界重建，CQB1/CQB2/CQB3 记录混装也能识别；重复 ID 若物理记录范围冲突会拒绝重建。
+
+读路径只有在可互换故障（缺失、头损坏、存储载荷损坏、明文身份不符）上才会切换到另一副本。未知编码不视为可互换：它可能来自更新的 reader，静默改读副本会掩盖版本差异，因此读链在该处停止并报错。
 
 ## 验证
 
@@ -38,6 +43,7 @@ go run ./cmd/contentquilt gc -repo /tmp/cq
 go test ./...
 go test -race ./...
 go test ./... -run 'TestReplacePinnedRead|TestStaleGCPlan|TestPackFallback'
+go test ./... -run 'TestNewBlocksAreCQB3|TestUpgradeLoosePreservesIdentityAndResumesAfterInterruption|TestUnknownEncodingDoesNotSilentlyFallBack|TestRebuildPackIndexReadsMixedVersionRecords'
 go test ./... -bench BenchmarkLocalizedReplacement -benchmem
 ```
 

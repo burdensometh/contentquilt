@@ -66,7 +66,7 @@ func TestPackIndexRebuildReadsExactRecords(t *testing.T) {
 	}
 	for id, expected := range original.Entries {
 		actual := rebuilt.Entries[id]
-		if actual.RecordOffset != expected.RecordOffset || actual.RecordLength != expected.RecordLength || actual.PlainLength != expected.PlainLength {
+		if actual.RecordOffset != expected.RecordOffset || actual.RecordLength != expected.RecordLength || actual.PlainLength != expected.PlainLength || actual.Version != expected.Version {
 			t.Fatalf("rebuilt range differs for %s: got %+v want %+v", id, actual, expected)
 		}
 	}

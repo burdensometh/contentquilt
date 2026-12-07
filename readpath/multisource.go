@@ -54,13 +54,13 @@ func (s *SourceSet) Name() string { return "source-set" }
 func (s *SourceSet) Get(id blockstore.ID) ([]byte, error) {
 	sources := s.Snapshot()
 	var failures []error
-	for index, source := range sources {
+	for _, source := range sources {
 		data, err := source.Get(id)
 		if err == nil {
 			return data, nil
 		}
 		failures = append(failures, err)
-		if index == 0 && !blockstore.FallbackAllowed(err) {
+		if !blockstore.FallbackAllowed(err) {
 			break
 		}
 	}

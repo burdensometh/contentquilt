@@ -127,7 +127,8 @@ func CompareIndexes(original, rebuilt blockstore.PackIndex) []Issue {
 			issues = append(issues, Issue{Kind: IssueIndexDrift, BlockID: id, Detail: "entry missing after rebuild"})
 			continue
 		}
-		if expected.RecordOffset != actual.RecordOffset || expected.RecordLength != actual.RecordLength || expected.PlainLength != actual.PlainLength {
+		if expected.RecordOffset != actual.RecordOffset || expected.RecordLength != actual.RecordLength || expected.PlainLength != actual.PlainLength ||
+			(expected.Version != 0 && expected.Version != actual.Version) {
 			issues = append(issues, Issue{Kind: IssueIndexDrift, BlockID: id, Detail: "record range differs from pack scan"})
 		}
 	}

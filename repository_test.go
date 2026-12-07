@@ -189,6 +189,99 @@ func TestFailedAtomicReadDoesNotOverwriteDestination(t *testing.T) {
 	}
 }
 
+func TestMigrationChangesOnlyEncodingVersion(t *testing.T) {
+	repo, err := Open(t.TempDir(), testOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("pre-upgrade payload/"), 700)
+	receipt, err := repo.Put("object", bytes.NewReader(payload), PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestBefore, err := repo.Manifests().Get("object", receipt.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pointerBefore, err := repo.Manifests().Current("object")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledgerBefore := repo.References().Snapshot()
+	// Rewrite every loose block as its historical CQB2 form to simulate a
+	// repository that predates the CQB3 writer.
+	ids, err := repo.Blocks().IDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		plain, err := repo.Blocks().Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, _, err := blockstore.EncodeV2(plain, blockstore.CodecZlib)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(loosePath(repo.Blocks().Root(), id), encoded, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	versionsBefore, unknownBefore, err := repo.LooseVersions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(versionsBefore[2]) != len(ids) || len(unknownBefore) != 0 {
+		t.Fatalf("fixture not fully CQB2: %+v", versionsBefore)
+	}
+
+	report, err := repo.MigrateLoose(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Upgraded) != len(ids) || len(report.Failed) != 0 {
+		t.Fatalf("unexpected migration report: %+v", report)
+	}
+
+	manifestAfter, err := repo.Manifests().Get("object", receipt.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pointerAfter, err := repo.Manifests().Current("object")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifestAfter.Generation != manifestBefore.Generation || manifestAfter.RootDigest != manifestBefore.RootDigest {
+		t.Fatal("migration changed the object generation")
+	}
+	if pointerAfter.Generation != pointerBefore.Generation || pointerAfter.Sequence != pointerBefore.Sequence {
+		t.Fatal("migration changed the published pointer")
+	}
+	if ledgerAfter := repo.References().Snapshot(); ledgerAfter.Epoch != ledgerBefore.Epoch || ledgerAfter.Counts == nil || len(ledgerAfter.Counts) != len(ledgerBefore.Counts) {
+		t.Fatal("migration touched the reference ledger")
+	}
+	handle, err := repo.OpenObject("object", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := handle.ReadAll()
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("published bytes changed: %v", err)
+	}
+	versionsAfter, _, err := repo.LooseVersions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(versionsAfter[3]) != len(ids) {
+		t.Fatalf("not all blocks upgraded: %+v", versionsAfter)
+	}
+}
+
+func loosePath(root string, id blockstore.ID) string {
+	value := string(id)
+	return filepath.Join(root, "blocks", value[:2], value[2:]+".cqb")
+}
+
 func BenchmarkLocalizedReplacement(b *testing.B) {
 	base := bytes.Repeat([]byte("0123456789abcdef"), 1<<16)
 	for i := 0; i < b.N; i++ {

@@ -30,7 +30,7 @@ func DecodeV1(encoded []byte, expected ID) ([]byte, error) {
 	if crc32.ChecksumIEEE(plain) != binary.BigEndian.Uint32(encoded[12:16]) {
 		return nil, fmt.Errorf("%w: v1 crc mismatch", ErrCorruptStored)
 	}
-	if Sum(plain) != expected {
+	if expected != "" && Sum(plain) != expected {
 		return nil, fmt.Errorf("%w: v1 identity mismatch", ErrCorruptPlain)
 	}
 	return append([]byte(nil), plain...), nil

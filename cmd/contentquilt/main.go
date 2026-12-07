@@ -36,13 +36,15 @@ func run(args []string) error {
 		return gc(args[1:])
 	case "pack":
 		return pack(args[1:])
+	case "migrate":
+		return migrate(args[1:])
 	default:
 		return usage()
 	}
 }
 
 func usage() error {
-	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack> [options]")
+	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack|migrate> [options]")
 }
 
 func openRepository(root string) (*contentquilt.Repository, error) {
@@ -192,6 +194,26 @@ func pack(args []string) error {
 		Path  string `json:"path"`
 		Index any    `json:"index"`
 	}{path, index})
+}
+
+func migrate(args []string) error {
+	set := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	root := set.String("repo", "", "repository path")
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	if *root == "" {
+		return errors.New("migrate requires -repo")
+	}
+	repo, err := openRepository(*root)
+	if err != nil {
+		return err
+	}
+	report, err := repo.MigrateLoose(nil)
+	if err != nil {
+		return err
+	}
+	return printJSON(report)
 }
 
 func printJSON(value any) error {

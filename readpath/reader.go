@@ -138,7 +138,7 @@ func (h *Handle) ReadRange(offset, length int64) ([]byte, Receipt, error) {
 func (r *Reader) readBlock(id blockstore.ID) ([]byte, []Attempt, error) {
 	var attempts []Attempt
 	var failures []error
-	for index, source := range r.sources {
+	for _, source := range r.sources {
 		plain, err := source.Get(id)
 		if err == nil {
 			attempts = append(attempts, Attempt{Source: source.Name(), BlockID: id, Success: true})
@@ -146,7 +146,11 @@ func (r *Reader) readBlock(id blockstore.ID) ([]byte, []Attempt, error) {
 		}
 		attempts = append(attempts, Attempt{Source: source.Name(), BlockID: id, Class: blockstore.Classify(err)})
 		failures = append(failures, fmt.Errorf("%s: %w", source.Name(), err))
-		if index == 0 && !blockstore.FallbackAllowed(err) {
+		// Only interchangeable faults (missing bytes, corrupt header/payload,
+		// plaintext identity) may move on to another replica. An unknown
+		// encoding might be a newer reader's format; silently reading a replica
+		// would hide the version skew, so the chain stops there.
+		if !blockstore.FallbackAllowed(err) {
 			break
 		}
 	}

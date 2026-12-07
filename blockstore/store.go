@@ -62,10 +62,13 @@ func (s *Store) Put(data []byte, codec Codec) (Receipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if existing, readErr := os.ReadFile(path); readErr == nil {
-		if _, _, decodeErr := Decode(existing, meta.ID); decodeErr != nil {
+		_, existingMeta, decodeErr := Decode(existing, meta.ID)
+		if decodeErr != nil {
 			return Receipt{}, fmt.Errorf("existing block invalid: %w", decodeErr)
 		}
-		return Receipt{Metadata: meta, Created: false, Path: path}, nil
+		// Report the record actually on disk; an existing legacy block is not
+		// rewritten just because a newer writer asked to store the same bytes.
+		return Receipt{Metadata: existingMeta, Created: false, Path: path}, nil
 	} else if !errors.Is(readErr, fs.ErrNotExist) {
 		return Receipt{}, readErr
 	}
@@ -100,8 +103,8 @@ func (s *Store) Put(data []byte, codec Codec) (Receipt, error) {
 		if _, statErr := os.Stat(path); statErr == nil {
 			existing, readErr := os.ReadFile(path)
 			if readErr == nil {
-				if _, _, decodeErr := Decode(existing, meta.ID); decodeErr == nil {
-					return Receipt{Metadata: meta, Created: false, Path: path}, nil
+				if _, existingMeta, decodeErr := Decode(existing, meta.ID); decodeErr == nil {
+					return Receipt{Metadata: existingMeta, Created: false, Path: path}, nil
 				}
 			}
 		}
@@ -130,19 +133,45 @@ func (s *Store) Get(id ID) ([]byte, error) {
 }
 
 func (s *Store) Inspect(id ID) (Metadata, error) {
-	path, err := s.path(id)
-	if err != nil {
-		return Metadata{}, err
-	}
-	encoded, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return Metadata{}, fmt.Errorf("%w: %s", ErrMissing, id)
-	}
+	encoded, err := s.Encoded(id)
 	if err != nil {
 		return Metadata{}, err
 	}
 	_, meta, err := Decode(encoded, id)
 	return meta, err
+}
+
+// Encoded returns the raw on-disk record for an id without decoding it. It is
+// used by migration to preserve a block's physical identity while changing only
+// its encoding version.
+func (s *Store) Encoded(id ID) ([]byte, error) {
+	path, err := s.path(id)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	encoded, err := os.ReadFile(path)
+	s.mu.RUnlock()
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%w: %s", ErrMissing, id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return encoded, nil
+}
+
+// FormatVersion reports which persisted block version a loose record uses.
+func (s *Store) FormatVersion(id ID) (uint8, error) {
+	encoded, err := s.Encoded(id)
+	if err != nil {
+		return 0, err
+	}
+	version, ok := EncodedVersion(encoded)
+	if !ok {
+		return 0, fmt.Errorf("%w: %s", ErrUnsupported, id)
+	}
+	return version, nil
 }
 
 func (s *Store) Delete(id ID) error {

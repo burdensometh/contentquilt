@@ -210,3 +210,16 @@ func (r *Repository) BuildPack(name string) (blockstore.PackIndex, string, error
 	index, err := blockstore.BuildPack(path, r.blocks, ids)
 	return index, path, err
 }
+
+// MigrateLoose upgrades persisted loose blocks to the current CQB3 encoding.
+// It is safe to rerun after an interruption: blocks already in the current
+// version are skipped, and a failed block keeps its original record. Manifests,
+// generations and published object bytes are not touched.
+func (r *Repository) MigrateLoose(ids []blockstore.ID) (blockstore.UpgradeReport, error) {
+	return r.blocks.UpgradeLoose(ids)
+}
+
+// LooseVersions reports the physical encoding version of every loose block.
+func (r *Repository) LooseVersions() (map[uint8][]blockstore.ID, []blockstore.ID, error) {
+	return r.blocks.LooseVersions()
+}
