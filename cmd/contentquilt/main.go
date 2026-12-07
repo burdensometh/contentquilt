@@ -1,12 +1,15 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"contentquilt"
 	"contentquilt/manifest"
@@ -92,6 +95,7 @@ func get(args []string) error {
 	output := set.String("output", "-", "output file or -")
 	offset := set.Int64("offset", 0, "range start")
 	length := set.Int64("length", -1, "range length")
+	leaseTTL := set.Duration("lease-ttl", time.Minute, "read lease ttl; renewed while the read runs, expires after a crash")
 	if err := set.Parse(args); err != nil {
 		return err
 	}
@@ -99,10 +103,14 @@ func get(args []string) error {
 	if err != nil {
 		return err
 	}
-	handle, err := repo.OpenObject(*key, manifest.Generation(*generation))
+	// Pin the generation for the whole read so a concurrent replace+GC in
+	// another process cannot collect the blocks mid-read; the lease is
+	// renewed until this process exits or finishes.
+	handle, release, err := repo.PinObject(*key, manifest.Generation(*generation), newLeaseID(), *leaseTTL)
 	if err != nil {
 		return err
 	}
+	defer release()
 	if *length < 0 {
 		*length = handle.Object().Length - *offset
 	}
@@ -116,6 +124,14 @@ func get(args []string) error {
 	}
 	_, err = handle.WriteFileAtomic(*output, *offset, *length)
 	return err
+}
+
+func newLeaseID() string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("cli-get-%d", os.Getpid())
+	}
+	return fmt.Sprintf("cli-get-%d-%s", os.Getpid(), hex.EncodeToString(raw[:]))
 }
 
 func stat(args []string) error {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"contentquilt/blockstore"
@@ -161,17 +162,152 @@ func (r *Repository) OpenObject(key string, generation manifest.Generation) (*re
 	return r.reader.Open(key, generation)
 }
 
-// PinObject opens an immutable generation and records a durable lease before GC can plan deletion.
-// The returned release function is idempotent.
-func (r *Repository) PinObject(key string, generation manifest.Generation, leaseID string, ttl time.Duration) (*readpath.Handle, func() error, error) {
+// ErrLeaseLost reports a pinned read whose lease protection lapsed before the
+// read completed: the renewal loop observed a failure, or the lease deadline
+// passed without a successful renewal. Reads failing with this error never
+// ran outside lease protection silently.
+var ErrLeaseLost = errors.New("pinned read lost lease protection")
+
+// PinnedHandle reads one immutable generation while a background loop keeps
+// its read lease renewed past the original ttl. Only this handle's ownership
+// token can renew or release the lease; if the process dies the lease simply
+// stops being renewed and expires at its last absolute deadline.
+type PinnedHandle struct {
+	handle *readpath.Handle
+	ledger *refs.Ledger
+	clock  refs.Clock
+	ttl    time.Duration
+
+	mu       sync.Mutex
+	lease    refs.Lease
+	renewErr error
+	stop     chan struct{}
+	done     chan struct{}
+}
+
+// PinObject opens an immutable generation and records a durable lease before
+// GC can plan deletion. The lease is renewed in the background at a fraction
+// of the ttl until the returned release function is called; renewal is
+// atomic, so a concurrent GC planner either goes stale or observes the
+// extended lease. The release function is idempotent.
+func (r *Repository) PinObject(key string, generation manifest.Generation, leaseID string, ttl time.Duration) (*PinnedHandle, func() error, error) {
 	handle, err := r.reader.Open(key, generation)
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := r.refs.Acquire(leaseID, key, handle.Object(), ttl); err != nil {
+	lease, err := r.refs.Acquire(leaseID, key, handle.Object(), ttl)
+	if err != nil {
 		return nil, nil, err
 	}
-	return handle, func() error { return r.refs.Release(leaseID) }, nil
+	pinned := &PinnedHandle{
+		handle: handle, ledger: r.refs, clock: r.options.Clock, ttl: ttl,
+		lease: lease, stop: make(chan struct{}), done: make(chan struct{}),
+	}
+	go pinned.renewLoop()
+	var once sync.Once
+	var releaseErr error
+	release := func() error {
+		once.Do(func() { releaseErr = pinned.close() })
+		return releaseErr
+	}
+	return pinned, release, nil
+}
+
+func (p *PinnedHandle) renewLoop() {
+	defer close(p.done)
+	interval := p.ttl / 3
+	if interval < time.Millisecond {
+		interval = time.Millisecond
+	}
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-p.stop:
+			return
+		case <-timer.C:
+			p.mu.Lock()
+			id, owner := p.lease.ID, p.lease.Owner
+			p.mu.Unlock()
+			lease, err := p.ledger.Renew(id, owner, p.ttl)
+			p.mu.Lock()
+			if err != nil {
+				p.renewErr = err
+				p.mu.Unlock()
+				return
+			}
+			p.lease = lease
+			p.mu.Unlock()
+			timer.Reset(interval)
+		}
+	}
+}
+
+func (p *PinnedHandle) close() error {
+	close(p.stop)
+	<-p.done
+	p.mu.Lock()
+	id, owner := p.lease.ID, p.lease.Owner
+	p.mu.Unlock()
+	return p.ledger.Release(id, owner)
+}
+
+// protection fails closed: a read may only proceed while the lease is known
+// live and renewal is healthy, so a read never silently continues across a
+// protection gap.
+func (p *PinnedHandle) protection() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.renewErr != nil {
+		return fmt.Errorf("%w: renewal failed: %w", ErrLeaseLost, p.renewErr)
+	}
+	if !p.clock.Now().Before(p.lease.ExpiresAt) {
+		return fmt.Errorf("%w: lease %s expired before renewal completed", ErrLeaseLost, p.lease.ID)
+	}
+	return nil
+}
+
+func (p *PinnedHandle) Object() manifest.Object { return p.handle.Object() }
+
+// Lease returns the lease state last confirmed by the renewal loop.
+func (p *PinnedHandle) Lease() refs.Lease {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lease
+}
+
+func (p *PinnedHandle) ReadAll() ([]byte, readpath.Receipt, error) {
+	return p.ReadRange(0, p.handle.Object().Length)
+}
+
+func (p *PinnedHandle) ReadRange(offset, length int64) ([]byte, readpath.Receipt, error) {
+	if err := p.protection(); err != nil {
+		return nil, readpath.Receipt{Key: p.handle.Object().Key, Generation: p.handle.Object().Generation, Offset: offset, Length: length}, err
+	}
+	data, receipt, err := p.handle.ReadRange(offset, length)
+	if err != nil {
+		return nil, receipt, err
+	}
+	if err := p.protection(); err != nil {
+		return nil, receipt, err
+	}
+	return data, receipt, nil
+}
+
+// WriteFileAtomic preserves an existing destination unless the complete range
+// succeeds under lease protection.
+func (p *PinnedHandle) WriteFileAtomic(path string, offset, length int64) (readpath.Receipt, error) {
+	if err := p.protection(); err != nil {
+		return readpath.Receipt{}, err
+	}
+	receipt, err := p.handle.WriteFileAtomic(path, offset, length)
+	if err != nil {
+		return receipt, err
+	}
+	if err := p.protection(); err != nil {
+		return receipt, err
+	}
+	return receipt, nil
 }
 
 func (r *Repository) Blocks() *blockstore.Store  { return r.blocks }
@@ -192,13 +328,21 @@ func (r *Repository) AddPackFallback(path, indexPath string) error {
 	return nil
 }
 
+// Collect plans and sweeps unreferenced, unleased blocks. A lease renewal or
+// publish landing between plan and sweep makes the plan stale; that is the
+// safety mechanism working, so Collect re-plans from fresh state a bounded
+// number of times before reporting ErrStalePlan to the caller.
 func (r *Repository) Collect() (refs.SweepReceipt, error) {
-	ids, err := r.blocks.IDs()
-	if err != nil {
-		return refs.SweepReceipt{}, err
+	for attempt := 0; ; attempt++ {
+		ids, err := r.blocks.IDs()
+		if err != nil {
+			return refs.SweepReceipt{}, err
+		}
+		receipt, err := r.refs.Sweep(r.refs.Plan(ids), r.blocks)
+		if !errors.Is(err, refs.ErrStalePlan) || attempt >= 4 {
+			return receipt, err
+		}
 	}
-	plan := r.refs.Plan(ids)
-	return r.refs.Sweep(plan, r.blocks)
 }
 
 func (r *Repository) BuildPack(name string) (blockstore.PackIndex, string, error) {

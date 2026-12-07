@@ -87,6 +87,147 @@ func TestPinnedOldGenerationSurvivesReplaceAndGC(t *testing.T) {
 	}
 }
 
+func TestPinnedReadersDoNotReleaseEachOther(t *testing.T) {
+	repo, err := Open(t.TempDir(), testOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := bytes.Repeat([]byte("shared-old-generation/"), 500)
+	initial, err := repo.Put("object", bytes.NewReader(old), PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, release1, err := repo.PinObject("object", initial.Generation, "reader-1", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle2, release2, err := repo.PinObject("object", initial.Generation, "reader-2", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := bytes.Repeat([]byte("replacement-generation/"), 500)
+	if _, err := repo.Put("object", bytes.NewReader(replacement), PutOptions{ExpectedCurrent: initial.Generation}); err != nil {
+		t.Fatal(err)
+	}
+	// reader-1 leaves; reader-2's lease must keep the old generation alive.
+	if err := release1(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.Collect(); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := handle2.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, old) {
+		t.Fatal("remaining reader lost old-generation blocks after the other reader released")
+	}
+	if err := release2(); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := repo.Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(receipt.Deleted) == 0 {
+		t.Fatal("expected old-generation blocks swept once every reader released")
+	}
+}
+
+func TestPinnedReadSurvivesConcurrentReplaceAndGC(t *testing.T) {
+	root := t.TempDir()
+	readerRepo, err := Open(root, testOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A second repository instance over the same root stands in for the
+	// concurrent replacer+collector process.
+	writerRepo, err := Open(root, testOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := bytes.Repeat([]byte("cross-process-old/"), 500)
+	initial, err := readerRepo.Put("object", bytes.NewReader(old), PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The ttl is far shorter than the read: only renewal keeps the lease live.
+	handle, release, err := readerRepo.PinObject("object", initial.Generation, "long-reader", 150*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	replacement := bytes.Repeat([]byte("cross-process-new/"), 500)
+	if _, err := writerRepo.Put("object", bytes.NewReader(replacement), PutOptions{ExpectedCurrent: initial.Generation}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(700 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, err := writerRepo.Collect(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	got, _, err := handle.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, old) {
+		t.Fatal("renewed reader lost old-generation blocks under concurrent GC")
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := writerRepo.Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(receipt.Deleted) == 0 {
+		t.Fatal("expected old-generation blocks swept after the reader released")
+	}
+}
+
+func TestPinnedReadFailsClosedWhenLeaseLost(t *testing.T) {
+	repo, err := Open(t.TempDir(), testOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("fail-closed/"), 500)
+	initial, err := repo.Put("object", bytes.NewReader(payload), PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, release, err := repo.PinObject("object", initial.Generation, "reader-x", 120*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	// The lease disappears underneath the reader; the renewal loop must
+	// notice and every further read must fail instead of running unprotected.
+	lease, ok := repo.References().Snapshot().Leases["reader-x"]
+	if !ok {
+		t.Fatal("lease not recorded")
+	}
+	if err := repo.References().Release("reader-x", lease.Owner); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, _, err := handle.ReadAll()
+		if errors.Is(err, ErrLeaseLost) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("expected ErrLeaseLost, got %v", err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("reads kept succeeding after lease protection was lost")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func TestStaleGCPlanCannotDeleteNewReference(t *testing.T) {
 	repo, err := Open(t.TempDir(), testOptions())
 	if err != nil {

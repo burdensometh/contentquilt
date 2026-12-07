@@ -25,6 +25,11 @@ type ReconcileReport struct {
 func (l *Ledger) Reconcile(current []manifest.Object, lookup func(string, manifest.Generation) (manifest.Object, error), apply bool) (ReconcileReport, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	unlock, err := l.beginLocked()
+	if err != nil {
+		return ReconcileReport{}, err
+	}
+	defer unlock()
 	l.dropExpiredLocked()
 	report := ReconcileReport{BeforeEpoch: l.state.Epoch, AfterEpoch: l.state.Epoch, Applied: apply}
 	derived := make(map[blockstore.ID]int64)

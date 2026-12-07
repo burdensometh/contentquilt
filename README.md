@@ -12,7 +12,9 @@ go run ./cmd/contentquilt pack -repo /tmp/cq -name backup-1
 go run ./cmd/contentquilt gc -repo /tmp/cq
 ```
 
-`put` 在块全部持久化后写不可变清单，再原子替换 current pointer。`get` 打开时固定对象代；向文件输出时先完整读到临时文件，失败不会覆盖旧目标。`pack` 逐块重新校验后生成不可变 pack，并最后发布 JSON 索引。`gc` 的计划绑定引用账 epoch，计划和执行之间若对象重新引用、租约变化或账本重建，旧计划会被拒绝。
+`put` 在块全部持久化后写不可变清单，再原子替换 current pointer。`get` 打开时固定对象代并持有读租约，读取期间按 ttl 的分数间隔自动续期；向文件输出时先完整读到临时文件，失败不会覆盖旧目标。`pack` 逐块重新校验后生成不可变 pack，并最后发布 JSON 索引。`gc` 的计划绑定引用账 epoch，计划和执行之间若对象重新引用、租约变化或账本重建，旧计划会被拒绝。
+
+读租约带所有权令牌：acquire 时铸出随机令牌，只有持令牌的 reader 能续期或释放；同一旧代的多个 reader 各持独立租约，互不释放对方保护。续期是单次原子变更并使此前生成的 GC 计划过期，账本每次操作先取跨进程文件锁并重读磁盘状态，因此另一进程的替换+回收与续期并发时不存在保护空窗。进程崩溃后租约停止续期，按原绝对截止自然到期；同一租约 ID 重开时剩余期限沿原绝对截止继续，不重新计时。
 
 ## 目录
 
@@ -20,7 +22,7 @@ go run ./cmd/contentquilt gc -repo /tmp/cq
 - `blockstore`：块编码、loose store、pack 与索引重建。
 - `manifest`：不可变对象代、current pointer 与墓碑。
 - `readpath`：固定代范围读、主备互换和来源回执。
-- `refs`：引用计数、读租约和 epoch-bound GC。
+- `refs`：引用计数、带所有权令牌的读租约和 epoch-bound GC。
 - `verify`：对象字节、物理块、引用账和索引对账。
 - `cmd/contentquilt`：用户可触达的本地对象操作入口。
 

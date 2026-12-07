@@ -26,7 +26,10 @@ type SweepReceipt struct {
 func (l *Ledger) Plan(storeIDs []blockstore.ID) Plan {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.dropExpiredLocked()
+	if unlock, err := l.beginLocked(); err == nil {
+		defer unlock()
+		l.dropExpiredLocked()
+	}
 	plan := Plan{LedgerEpoch: l.state.Epoch, CreatedAt: l.clock.Now()}
 	for _, id := range storeIDs {
 		if l.state.Counts[id] == 0 && !l.blockLeasedLocked(id) {
@@ -45,6 +48,11 @@ func (l *Ledger) Sweep(plan Plan, store BlockDeleter) (SweepReceipt, error) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	unlock, err := l.beginLocked()
+	if err != nil {
+		return SweepReceipt{}, err
+	}
+	defer unlock()
 	l.dropExpiredLocked()
 	if plan.LedgerEpoch != l.state.Epoch {
 		return SweepReceipt{}, ErrStalePlan

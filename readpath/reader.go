@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"time"
 
 	"contentquilt/blockstore"
 	"contentquilt/manifest"
@@ -17,11 +16,6 @@ import (
 type Source interface {
 	Name() string
 	Get(blockstore.ID) ([]byte, error)
-}
-
-type LeaseManager interface {
-	Acquire(id, key string, object manifest.Object, ttl time.Duration) (any, error)
-	Release(id string) error
 }
 
 // Hook supports deterministic replace/read/GC interleavings in native tests.
