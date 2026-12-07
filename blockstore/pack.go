@@ -102,8 +102,9 @@ func BuildPack(path string, source *Store, ids []ID) (PackIndex, error) {
 }
 
 type PackSource struct {
-	path  string
-	index PackIndex
+	path      string
+	indexPath string
+	index     PackIndex
 }
 
 func OpenPack(path, indexPath string) (*PackSource, error) {
@@ -118,8 +119,11 @@ func OpenPack(path, indexPath string) (*PackSource, error) {
 	if index.Version != 2 || index.Pack != filepath.Base(path) {
 		return nil, fmt.Errorf("pack index identity mismatch")
 	}
-	return &PackSource{path: path, index: index}, nil
+	return &PackSource{path: path, indexPath: indexPath, index: index}, nil
 }
+
+// Index returns the immutable pack index loaded for this source.
+func (p *PackSource) Index() PackIndex { return p.index }
 
 func (p *PackSource) Name() string { return "pack:" + filepath.Base(p.path) }
 

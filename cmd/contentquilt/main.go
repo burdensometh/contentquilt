@@ -36,13 +36,15 @@ func run(args []string) error {
 		return gc(args[1:])
 	case "pack":
 		return pack(args[1:])
+	case "receipts":
+		return receipts(args[1:])
 	default:
 		return usage()
 	}
 }
 
 func usage() error {
-	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack> [options]")
+	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack|receipts> [options]")
 }
 
 func openRepository(root string) (*contentquilt.Repository, error) {
@@ -192,6 +194,58 @@ func pack(args []string) error {
 		Path  string `json:"path"`
 		Index any    `json:"index"`
 	}{path, index})
+}
+
+// receipts inspects and consumes the durable read-receipt journal.
+//
+//	receipts -repo DIR                 list pending receipts
+//	receipts -repo DIR -consume        re-verify faults and print the queue report
+//	receipts -repo DIR -repair         consume, queue and apply pack repairs
+func receipts(args []string) error {
+	set := flag.NewFlagSet("receipts", flag.ContinueOnError)
+	root := set.String("repo", "", "repository path")
+	consume := set.Bool("consume", false, "consume pending receipts and re-verify root causes")
+	repair := set.Bool("repair", false, "consume receipts and apply verified repairs")
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	if *root == "" {
+		return errors.New("receipts requires -repo")
+	}
+	repo, err := openRepository(*root)
+	if err != nil {
+		return err
+	}
+	if *repair {
+		consumption, err := repo.ProcessReceipts()
+		if err != nil {
+			return err
+		}
+		repairReceipt, err := repo.ApplyReceiptQueue(consumption)
+		if err != nil {
+			return fmt.Errorf("apply receipt queue: %w", err)
+		}
+		return printJSON(struct {
+			Consumption any `json:"consumption"`
+			Repair      any `json:"repair"`
+		}{consumption, repairReceipt})
+	}
+	if *consume {
+		consumption, err := repo.ProcessReceipts()
+		if err != nil {
+			return err
+		}
+		return printJSON(consumption)
+	}
+	journal := repo.ReceiptJournal()
+	if journal == nil {
+		return errors.New("file receipt journal is not enabled for this repository")
+	}
+	pending, err := journal.Pending()
+	if err != nil {
+		return err
+	}
+	return printJSON(pending)
 }
 
 func printJSON(value any) error {

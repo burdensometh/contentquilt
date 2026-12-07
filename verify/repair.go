@@ -41,9 +41,24 @@ type WritableStore interface {
 	Put([]byte, blockstore.Codec) (blockstore.Receipt, error)
 }
 
+// RestorableStore can replace an existing (possibly corrupt) block file.
+// The concrete loose *blockstore.Store implements it; plain WritableStore
+// doubles keep using Put.
+type RestorableStore interface {
+	WritableStore
+	Restore([]byte, blockstore.Codec) (blockstore.Receipt, error)
+}
+
+func restoreBlock(primary WritableStore, data []byte) (blockstore.Receipt, error) {
+	if restorer, ok := primary.(RestorableStore); ok {
+		return restorer.Restore(data, blockstore.CodecZlib)
+	}
+	return primary.Put(data, blockstore.CodecZlib)
+}
+
 // PlanRepair selects a verified alternate for each missing or corrupt logical block.
 func PlanRepair(ids []blockstore.ID, primary blockReader, alternates []NamedReader) RepairPlan {
-	plan := RepairPlan{CreatedAt: time.Now().UTC()}
+	plan := RepairPlan{CreatedAt: time.Now().UTC(), Items: []RepairItem{}}
 	unique := make(map[blockstore.ID]struct{})
 	for _, id := range ids {
 		if _, seen := unique[id]; seen {
@@ -108,7 +123,7 @@ func ApplyRepair(plan RepairPlan, primary WritableStore, alternates []NamedReade
 			receipt.Failed = append(receipt.Failed, item)
 			continue
 		}
-		stored, err := primary.Put(data, blockstore.CodecZlib)
+		stored, err := restoreBlock(primary, data)
 		if err != nil || stored.ID != item.BlockID {
 			item.Reason = fmt.Sprintf("primary restore failed: %v", err)
 			receipt.Failed = append(receipt.Failed, item)

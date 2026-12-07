@@ -129,6 +129,55 @@ func (s *Store) Get(id ID) ([]byte, error) {
 	return plain, err
 }
 
+// Restore writes plaintext to its content-addressed loose path and atomically
+// replaces any existing file at that path — including a corrupt block that
+// Put would refuse to overwrite. The repair/audit caller is responsible for
+// verifying plaintext identity before calling Restore.
+func (s *Store) Restore(data []byte, codec Codec) (Receipt, error) {
+	encoded, meta, err := Encode(data, codec)
+	if err != nil {
+		return Receipt{}, err
+	}
+	path, err := s.path(meta.ID)
+	if err != nil {
+		return Receipt{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return Receipt{}, err
+	}
+	temporary, err := os.CreateTemp(filepath.Dir(path), ".block-restore-*.tmp")
+	if err != nil {
+		return Receipt{}, err
+	}
+	temporaryName := temporary.Name()
+	committed := false
+	defer func() {
+		_ = temporary.Close()
+		if !committed {
+			_ = os.Remove(temporaryName)
+		}
+	}()
+	if _, err := temporary.Write(encoded); err != nil {
+		return Receipt{}, err
+	}
+	if err := temporary.Sync(); err != nil {
+		return Receipt{}, err
+	}
+	if err := temporary.Close(); err != nil {
+		return Receipt{}, err
+	}
+	if err := s.hook.BeforeBlockRename(meta.ID, temporaryName, path); err != nil {
+		return Receipt{}, err
+	}
+	if err := os.Rename(temporaryName, path); err != nil {
+		return Receipt{}, err
+	}
+	committed = true
+	return Receipt{Metadata: meta, Created: true, Path: path}, nil
+}
+
 func (s *Store) Inspect(id ID) (Metadata, error) {
 	path, err := s.path(id)
 	if err != nil {

@@ -21,6 +21,7 @@ const (
 type Location struct {
 	Kind         LocationKind `json:"kind"`
 	Name         string       `json:"name"`
+	Path         string       `json:"path,omitempty"`
 	PackPath     string       `json:"pack_path,omitempty"`
 	IndexPath    string       `json:"index_path,omitempty"`
 	RecordOffset int64        `json:"record_offset,omitempty"`
