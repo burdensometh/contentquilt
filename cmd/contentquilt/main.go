@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"contentquilt"
+	"contentquilt/blockstore"
 	"contentquilt/manifest"
 )
 
@@ -36,13 +38,15 @@ func run(args []string) error {
 		return gc(args[1:])
 	case "pack":
 		return pack(args[1:])
+	case "repair":
+		return repair(args[1:])
 	default:
 		return usage()
 	}
 }
 
 func usage() error {
-	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack> [options]")
+	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack|repair> [options]")
 }
 
 func openRepository(root string) (*contentquilt.Repository, error) {
@@ -198,4 +202,45 @@ func printJSON(value any) error {
 	encoder := json.NewEncoder(os.Stdout)
 	encoder.SetIndent("", "  ")
 	return encoder.Encode(value)
+}
+
+func repair(args []string) error {
+	set := flag.NewFlagSet("repair", flag.ContinueOnError)
+	root := set.String("repo", "", "repository path")
+	blockID := set.String("block", "", "logical block id to restore (comma-separated for several)")
+	packPath := set.String("pack", "", "pack file used as healthy replica")
+	indexPath := set.String("index", "", "pack index (defaults to <pack>.index.json)")
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	if *root == "" || *blockID == "" {
+		return errors.New("repair requires -repo and -block")
+	}
+	var ids []blockstore.ID
+	for _, raw := range strings.Split(*blockID, ",") {
+		if value := strings.TrimSpace(raw); value != "" {
+			ids = append(ids, blockstore.ID(value))
+		}
+	}
+	if len(ids) == 0 {
+		return errors.New("repair requires at least one block id")
+	}
+	repo, err := openRepository(*root)
+	if err != nil {
+		return err
+	}
+	if *packPath != "" {
+		index := *indexPath
+		if index == "" {
+			index = *packPath + ".index.json"
+		}
+		if err := repo.AddPackFallback(*packPath, index); err != nil {
+			return err
+		}
+	}
+	outcomes, err := repo.RepairLooseBlocks(ids)
+	if printErr := printJSON(outcomes); printErr != nil {
+		return printErr
+	}
+	return err
 }

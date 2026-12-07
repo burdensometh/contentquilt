@@ -189,6 +189,94 @@ func TestFailedAtomicReadDoesNotOverwriteDestination(t *testing.T) {
 	}
 }
 
+func TestRepositoryRepairRestoresCorruptLooseFromPack(t *testing.T) {
+	repo, err := Open(t.TempDir(), testOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("repo-repair/"), 800)
+	if _, err := repo.Put("object", bytes.NewReader(payload), PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_, packPath, err := repo.BuildPack("backup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.AddPackFallback(packPath, packPath+".index.json"); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := repo.Blocks().IDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := ids[0]
+	loosePath, err := repo.Blocks().LoosePath(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := os.ReadFile(loosePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded[len(encoded)-1] ^= 0xff
+	if err := os.WriteFile(loosePath, encoded, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.Blocks().Get(target); err == nil {
+		t.Fatal("expected corrupt loose block")
+	}
+
+	// Before repair, readers still get exact bytes through the healthy pack.
+	handle, err := repo.OpenObject("object", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := handle.ReadAll(); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("pack fallback broken before repair: %v", err)
+	}
+
+	countsBefore := repo.References().Snapshot().Counts
+	outcome, err := repo.RepairLooseBlock(target)
+	if err != nil {
+		t.Fatalf("repair failed: %v", err)
+	}
+	if !outcome.Restored || !outcome.LooseCreated {
+		t.Fatalf("unexpected repair outcome: %+v", outcome)
+	}
+	if got, err := repo.Blocks().Get(target); err != nil || blockstore.Sum(got) != target {
+		t.Fatalf("loose block not correctly restored: %v", err)
+	}
+	countsAfter := repo.References().Snapshot().Counts
+	if len(countsAfter) != len(countsBefore) {
+		t.Fatal("repair changed reference ledger size")
+	}
+	for id, count := range countsBefore {
+		if countsAfter[id] != count {
+			t.Fatalf("reference count changed for %s", id)
+		}
+	}
+	catalog, err := repo.LocationCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := catalog.History(target)
+	var sawQuarantine, sawRestore bool
+	for _, event := range history {
+		if event.Event == blockstore.EventQuarantined && event.Reason != "" {
+			sawQuarantine = true
+		}
+		if event.Event == blockstore.EventLooseRestored {
+			sawRestore = true
+		}
+	}
+	if !sawQuarantine || !sawRestore {
+		t.Fatalf("repair history incomplete: %+v", history)
+	}
+	if got, _, err := handle.ReadAll(); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("object read broken after repair: %v", err)
+	}
+}
+
 func BenchmarkLocalizedReplacement(b *testing.B) {
 	base := bytes.Repeat([]byte("0123456789abcdef"), 1<<16)
 	for i := 0; i < b.N; i++ {

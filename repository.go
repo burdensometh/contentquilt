@@ -2,11 +2,13 @@
 package contentquilt
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"contentquilt/blockstore"
@@ -14,6 +16,7 @@ import (
 	"contentquilt/manifest"
 	"contentquilt/readpath"
 	"contentquilt/refs"
+	"contentquilt/verify"
 )
 
 type Options struct {
@@ -33,6 +36,25 @@ type Repository struct {
 	manifests *manifest.Store
 	refs      *refs.Ledger
 	reader    *readpath.Reader
+	packs     []*blockstore.PackSource
+
+	catalogMu sync.Mutex
+	catalog   *blockstore.LocationCatalog
+}
+
+// LocationCatalog lazily opens the physical-location directory under the
+// repository root. Repair and pack registration share the same instance.
+func (r *Repository) LocationCatalog() (*blockstore.LocationCatalog, error) {
+	r.catalogMu.Lock()
+	defer r.catalogMu.Unlock()
+	if r.catalog == nil {
+		catalog, err := blockstore.OpenLocationCatalog(filepath.Join(r.root, "locations.json"))
+		if err != nil {
+			return nil, err
+		}
+		r.catalog = catalog
+	}
+	return r.catalog, nil
 }
 
 func Open(root string, options Options) (*Repository, error) {
@@ -189,7 +211,92 @@ func (r *Repository) AddPackFallback(path, indexPath string) error {
 		return err
 	}
 	r.reader = reader
+	r.packs = append(r.packs, pack)
+	// Keep the location directory consistent when one has been opened.
+	r.catalogMu.Lock()
+	catalog := r.catalog
+	r.catalogMu.Unlock()
+	if catalog != nil {
+		index, err := loadPackIndex(indexPath)
+		if err != nil {
+			return err
+		}
+		if err := catalog.RegisterPack(path, indexPath, index); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func loadPackIndex(indexPath string) (blockstore.PackIndex, error) {
+	data, err := os.ReadFile(indexPath)
+	if err != nil {
+		return blockstore.PackIndex{}, err
+	}
+	var index blockstore.PackIndex
+	if err := json.Unmarshal(data, &index); err != nil {
+		return blockstore.PackIndex{}, err
+	}
+	return index, nil
+}
+
+// RepairLooseBlock restores a damaged or missing loose block from a healthy
+// pack replica, re-verifying plaintext identity before any write and updating
+// the physical-location catalog in a recoverable order. Concurrent calls for
+// the same block converge on a single loose copy; the logical id and the
+// reference ledger are untouched.
+func (r *Repository) RepairLooseBlock(id blockstore.ID) (verify.RestoreOutcome, error) {
+	if _, err := blockstore.ParseID(string(id)); err != nil {
+		return verify.RestoreOutcome{}, err
+	}
+	catalog, err := r.LocationCatalog()
+	if err != nil {
+		return verify.RestoreOutcome{}, err
+	}
+	alternates := make([]verify.NamedReader, 0, len(r.packs))
+	for _, pack := range r.packs {
+		named, err := verify.NamedAlternate(pack.Name(), pack)
+		if err != nil {
+			return verify.RestoreOutcome{}, err
+		}
+		alternates = append(alternates, named)
+	}
+	repairer, err := verify.NewRepairer(r.blocks, catalog, alternates, nil)
+	if err != nil {
+		return verify.RestoreOutcome{}, err
+	}
+	return repairer.RestoreLoose(id)
+}
+
+// RepairLooseBlocks repairs many blocks; a failure on one block is collected
+// rather than aborting the rest.
+func (r *Repository) RepairLooseBlocks(ids []blockstore.ID) ([]verify.RestoreOutcome, error) {
+	catalog, err := r.LocationCatalog()
+	if err != nil {
+		return nil, err
+	}
+	alternates := make([]verify.NamedReader, 0, len(r.packs))
+	for _, pack := range r.packs {
+		named, err := verify.NamedAlternate(pack.Name(), pack)
+		if err != nil {
+			return nil, err
+		}
+		alternates = append(alternates, named)
+	}
+	repairer, err := verify.NewRepairer(r.blocks, catalog, alternates, nil)
+	if err != nil {
+		return nil, err
+	}
+	outcomes := make([]verify.RestoreOutcome, 0, len(ids))
+	var failures []error
+	for _, id := range ids {
+		outcome, repairErr := repairer.RestoreLoose(id)
+		outcomes = append(outcomes, outcome)
+		if repairErr != nil {
+			failures = append(failures, fmt.Errorf("repair %s: %w", id, repairErr))
+		}
+	}
+	return outcomes, errors.Join(failures...)
 }
 
 func (r *Repository) Collect() (refs.SweepReceipt, error) {
@@ -208,5 +315,19 @@ func (r *Repository) BuildPack(name string) (blockstore.PackIndex, string, error
 	}
 	path := filepath.Join(r.root, "packs", name+".cqpack")
 	index, err := blockstore.BuildPack(path, r.blocks, ids)
+	if err != nil {
+		return blockstore.PackIndex{}, "", err
+	}
+	r.catalogMu.Lock()
+	catalog := r.catalog
+	r.catalogMu.Unlock()
+	if catalog != nil {
+		if err := catalog.RegisterLoose(ids); err != nil {
+			return blockstore.PackIndex{}, "", err
+		}
+		if err := catalog.RegisterPack(path, path+".index.json", index); err != nil {
+			return blockstore.PackIndex{}, "", err
+		}
+	}
 	return index, path, err
 }
