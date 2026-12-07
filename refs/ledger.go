@@ -21,6 +21,17 @@ type RealClock struct{}
 
 func (RealClock) Now() time.Time { return time.Now().UTC() }
 
+// Hook exposes deterministic failure boundaries around ledger persistence so
+// native tests can inject a reference-ledger update failure through the same
+// ordinary Hook interface used by the block and manifest stores.
+type Hook interface {
+	BeforeLedgerPersist(snapshot Snapshot) error
+}
+
+type NoopHook struct{}
+
+func (NoopHook) BeforeLedgerPersist(Snapshot) error { return nil }
+
 type Lease struct {
 	ID         string              `json:"id"`
 	Key        string              `json:"key"`
@@ -34,24 +45,36 @@ type Snapshot struct {
 	Epoch         uint64                  `json:"epoch"`
 	Counts        map[blockstore.ID]int64 `json:"counts"`
 	Leases        map[string]Lease        `json:"leases"`
-	UpdatedAt     time.Time               `json:"updated_at"`
+	// AppliedCommits records commit ids whose reference delta is already part
+	// of Counts. The marker is persisted in the same atomic snapshot as the
+	// counts, so re-driving a recovered commit applies its delta at most once.
+	AppliedCommits map[string]struct{} `json:"applied_commits,omitempty"`
+	UpdatedAt      time.Time           `json:"updated_at"`
 }
 
 type Ledger struct {
 	path  string
 	clock Clock
+	hook  Hook
 	mu    sync.Mutex
 	state Snapshot
 }
 
 func Open(path string, clock Clock) (*Ledger, error) {
+	return OpenWithHook(path, clock, nil)
+}
+
+func OpenWithHook(path string, clock Clock, hook Hook) (*Ledger, error) {
 	if clock == nil {
 		clock = RealClock{}
 	}
-	ledger := &Ledger{path: path, clock: clock}
+	if hook == nil {
+		hook = NoopHook{}
+	}
+	ledger := &Ledger{path: path, clock: clock, hook: hook}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		ledger.state = Snapshot{FormatVersion: 2, Counts: make(map[blockstore.ID]int64), Leases: make(map[string]Lease), UpdatedAt: clock.Now()}
+		ledger.state = Snapshot{FormatVersion: 2, Counts: make(map[blockstore.ID]int64), Leases: make(map[string]Lease), AppliedCommits: make(map[string]struct{}), UpdatedAt: clock.Now()}
 		if err := ledger.persist(); err != nil {
 			return nil, err
 		}
@@ -72,6 +95,9 @@ func Open(path string, clock Clock) (*Ledger, error) {
 	if ledger.state.Leases == nil {
 		ledger.state.Leases = make(map[string]Lease)
 	}
+	if ledger.state.AppliedCommits == nil {
+		ledger.state.AppliedCommits = make(map[string]struct{})
+	}
 	ledger.dropExpiredLocked()
 	return ledger, nil
 }
@@ -87,6 +113,53 @@ func (l *Ledger) ApplyPublish(oldObject *manifest.Object, newObject manifest.Obj
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	next := cloneSnapshot(l.state)
+	if err := applyDelta(&next, oldObject, newObject); err != nil {
+		return err
+	}
+	next.Epoch++
+	next.UpdatedAt = l.clock.Now()
+	if err := l.persistSnapshot(next); err != nil {
+		return err
+	}
+	l.state = next
+	return nil
+}
+
+// ApplyCommit applies the reference-count delta of one durable commit exactly
+// once. commitID is the commit journal identity: a recovered or retried drive
+// with the same id is a no-op because the AppliedCommits marker is persisted in
+// the same atomic snapshot as the counts.
+func (l *Ledger) ApplyCommit(commitID string, oldObject *manifest.Object, newObject manifest.Object) error {
+	if commitID == "" {
+		return errors.New("commit id required")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.dropExpiredLocked()
+	if _, applied := l.state.AppliedCommits[commitID]; applied {
+		return nil
+	}
+	next := cloneSnapshot(l.state)
+	if err := applyDelta(&next, oldObject, newObject); err != nil {
+		return err
+	}
+	if next.AppliedCommits == nil {
+		next.AppliedCommits = make(map[string]struct{})
+	}
+	next.AppliedCommits[commitID] = struct{}{}
+	next.Epoch++
+	next.UpdatedAt = l.clock.Now()
+	if err := l.persistSnapshot(next); err != nil {
+		return err
+	}
+	l.state = next
+	return nil
+}
+
+// applyDelta moves reference counts from oldObject's generation to
+// newObject's. A negative count means the ledger base does not match the
+// claimed predecessor and is rejected before anything is persisted.
+func applyDelta(next *Snapshot, oldObject *manifest.Object, newObject manifest.Object) error {
 	if oldObject != nil && !oldObject.Deleted {
 		for _, ref := range oldObject.Chunks {
 			next.Counts[ref.BlockID]--
@@ -100,12 +173,6 @@ func (l *Ledger) ApplyPublish(oldObject *manifest.Object, newObject manifest.Obj
 			next.Counts[ref.BlockID]++
 		}
 	}
-	next.Epoch++
-	next.UpdatedAt = l.clock.Now()
-	if err := l.persistSnapshot(next); err != nil {
-		return err
-	}
-	l.state = next
 	return nil
 }
 
@@ -238,6 +305,11 @@ func (l *Ledger) blockLeasedLocked(id blockstore.ID) bool {
 func (l *Ledger) persist() error { return l.persistSnapshot(l.state) }
 
 func (l *Ledger) persistSnapshot(snapshot Snapshot) error {
+	if l.hook != nil {
+		if err := l.hook.BeforeLedgerPersist(snapshot); err != nil {
+			return err
+		}
+	}
 	b, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return err
@@ -275,6 +347,12 @@ func cloneSnapshot(source Snapshot) Snapshot {
 	for id, lease := range source.Leases {
 		lease.BlockIDs = append([]blockstore.ID(nil), lease.BlockIDs...)
 		result.Leases[id] = lease
+	}
+	if source.AppliedCommits != nil {
+		result.AppliedCommits = make(map[string]struct{}, len(source.AppliedCommits))
+		for id := range source.AppliedCommits {
+			result.AppliedCommits[id] = struct{}{}
+		}
 	}
 	return result
 }

@@ -36,13 +36,15 @@ func run(args []string) error {
 		return gc(args[1:])
 	case "pack":
 		return pack(args[1:])
+	case "recover":
+		return recoverCommits(args[1:])
 	default:
 		return usage()
 	}
 }
 
 func usage() error {
-	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack> [options]")
+	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack|recover> [options]")
 }
 
 func openRepository(root string) (*contentquilt.Repository, error) {
@@ -56,6 +58,7 @@ func put(args []string) error {
 	inputPath := set.String("input", "-", "input file or -")
 	expected := set.String("expected", "", "expected current generation")
 	missing := set.Bool("missing", false, "require missing key")
+	commitID := set.String("commit-id", "", "idempotency token for this commit")
 	if err := set.Parse(args); err != nil {
 		return err
 	}
@@ -77,11 +80,34 @@ func put(args []string) error {
 	if err != nil {
 		return err
 	}
-	receipt, err := repo.Put(*key, input, contentquilt.PutOptions{ExpectedCurrent: manifest.Generation(*expected), RequireMissing: *missing})
+	receipt, err := repo.Put(*key, input, contentquilt.PutOptions{ExpectedCurrent: manifest.Generation(*expected), RequireMissing: *missing, CommitID: *commitID})
 	if err != nil {
 		return err
 	}
 	return printJSON(receipt)
+}
+
+func recoverCommits(args []string) error {
+	set := flag.NewFlagSet("recover", flag.ContinueOnError)
+	root := set.String("repo", "", "repository path")
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	if *root == "" {
+		return errors.New("recover requires -repo")
+	}
+	repo, err := openRepository(*root)
+	if err != nil {
+		return err
+	}
+	outcomes, err := repo.RecoverCommits()
+	if err != nil {
+		return err
+	}
+	return printJSON(struct {
+		Recovered int                            `json:"recovered"`
+		Outcomes  []contentquilt.RecoveryOutcome `json:"outcomes"`
+	}{Recovered: len(outcomes), Outcomes: outcomes})
 }
 
 func get(args []string) error {

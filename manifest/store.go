@@ -118,16 +118,55 @@ func (s *Store) getUnlocked(key string, generation Generation) (Object, error) {
 	return object, nil
 }
 
+// Publish writes the immutable manifest and advances the current pointer under
+// the conditional contract. It is the composition of WriteObject and
+// AdvancePointer and preserves the original hook boundaries.
 func (s *Store) Publish(object Object, condition PublishCondition) (PublishReceipt, error) {
 	if err := object.Validate(); err != nil {
 		return PublishReceipt{}, err
 	}
+	if err := s.WriteObject(object); err != nil {
+		return PublishReceipt{}, err
+	}
+	return s.AdvancePointer(object, condition)
+}
+
+// WriteObject durably stores the immutable generation manifest. It is idempotent
+// for the same object: an already present manifest with the same root digest is
+// accepted. The AfterManifestWrite hook runs after the durable write (and also
+// on the identical-existing path, matching Publish's historical behavior).
+func (s *Store) WriteObject(object Object) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	manifestPath := s.objectPath(object.Key, object.Generation)
+	manifestBytes, _ := json.MarshalIndent(object, "", "  ")
+	if err := atomicWriteExclusive(manifestPath, manifestBytes); err != nil {
+		if !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+		existing, readErr := s.getUnlocked(object.Key, object.Generation)
+		if readErr != nil || existing.RootDigest != object.RootDigest {
+			return errors.New("generation collision")
+		}
+	}
+	return s.hook.AfterManifestWrite(object)
+}
+
+// AdvancePointer evaluates the conditional-write contract against the current
+// pointer and atomically replaces it. If the pointer already names the
+// object's generation — a redrive after a crash in the rename-to-journal window
+// — the step is treated as already complete instead of failing the stale
+// precondition.
+func (s *Store) AdvancePointer(object Object, condition PublishCondition) (PublishReceipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current, currentErr := s.currentUnlocked(object.Key)
 	missing := errors.Is(currentErr, ErrNotFound)
 	if currentErr != nil && !missing {
 		return PublishReceipt{}, currentErr
+	}
+	if !missing && current.Generation == object.Generation {
+		return PublishReceipt{Key: object.Key, Generation: object.Generation, Previous: object.Previous, Sequence: current.Sequence, Deleted: object.Deleted}, nil
 	}
 	if condition.RequireMissing && !missing {
 		return PublishReceipt{}, ErrConflict
@@ -137,20 +176,6 @@ func (s *Store) Publish(object Object, condition PublishCondition) (PublishRecei
 	}
 	if object.Previous != "" && (missing || object.Previous != current.Generation) {
 		return PublishReceipt{}, ErrConflict
-	}
-	manifestPath := s.objectPath(object.Key, object.Generation)
-	manifestBytes, _ := json.MarshalIndent(object, "", "  ")
-	if err := atomicWriteExclusive(manifestPath, manifestBytes); err != nil {
-		if !errors.Is(err, fs.ErrExist) {
-			return PublishReceipt{}, err
-		}
-		existing, readErr := s.getUnlocked(object.Key, object.Generation)
-		if readErr != nil || existing.RootDigest != object.RootDigest {
-			return PublishReceipt{}, errors.New("generation collision")
-		}
-	}
-	if err := s.hook.AfterManifestWrite(object); err != nil {
-		return PublishReceipt{}, err
 	}
 	sequence := uint64(1)
 	if !missing {
@@ -171,6 +196,19 @@ func (s *Store) Publish(object Object, condition PublishCondition) (PublishRecei
 		return PublishReceipt{}, err
 	}
 	return PublishReceipt{Key: object.Key, Generation: object.Generation, Previous: object.Previous, Sequence: sequence, Deleted: object.Deleted}, nil
+}
+
+// RemoveObject deletes an unpublished generation manifest. The commit
+// coordinator uses it only for a conditional-write loser whose record is marked
+// aborted; the generation never reached a current pointer, so removing it keeps
+// the immutable chain linear and leaves its blocks to GC.
+func (s *Store) RemoveObject(key string, generation Generation) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := os.Remove(s.objectPath(key, generation)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (s *Store) ListAll() ([]Object, error) {
