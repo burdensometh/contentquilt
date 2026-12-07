@@ -66,6 +66,38 @@ func (s *Store) Current(key string) (Pointer, error) {
 	return s.currentUnlocked(key)
 }
 
+// ListPointers reads only the small current-pointer files. It is the cheap
+// authority for the current-generation set used by receipt-driven rebuilds;
+// it never walks the immutable object tree.
+func (s *Store) ListPointers() ([]Pointer, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entries, err := os.ReadDir(filepath.Join(s.root, "current"))
+	if err != nil {
+		return nil, err
+	}
+	pointers := make([]Pointer, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(s.root, "current", entry.Name()))
+		if err != nil {
+			return nil, err
+		}
+		var pointer Pointer
+		if err := json.Unmarshal(b, &pointer); err != nil {
+			return nil, fmt.Errorf("decode current pointer %s: %w", entry.Name(), err)
+		}
+		if pointer.Key == "" || pointer.Generation == "" {
+			return nil, errors.New("current pointer identity mismatch")
+		}
+		pointers = append(pointers, pointer)
+	}
+	sort.Slice(pointers, func(i, j int) bool { return pointers[i].Key < pointers[j].Key })
+	return pointers, nil
+}
+
 func (s *Store) currentUnlocked(key string) (Pointer, error) {
 	b, err := os.ReadFile(s.pointerPath(key))
 	if errors.Is(err, fs.ErrNotExist) {

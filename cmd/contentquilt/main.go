@@ -36,13 +36,17 @@ func run(args []string) error {
 		return gc(args[1:])
 	case "pack":
 		return pack(args[1:])
+	case "rebuild":
+		return rebuildLedger(args[1:])
+	case "rebuild-receipts", "rebuild-ledger", "rebuild-from-receipts":
+		return rebuildLedger(args[1:])
 	default:
 		return usage()
 	}
 }
 
 func usage() error {
-	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack> [options]")
+	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack|rebuild> [options]")
 }
 
 func openRepository(root string) (*contentquilt.Repository, error) {
@@ -192,6 +196,32 @@ func pack(args []string) error {
 		Path  string `json:"path"`
 		Index any    `json:"index"`
 	}{path, index})
+}
+
+func rebuildLedger(args []string) error {
+	set := flag.NewFlagSet("rebuild", flag.ContinueOnError)
+	root := set.String("repo", "", "repository path")
+	receiptsDir := set.String("receipts-dir", "", "override receipt directory (default: <repo>/refs/receipts)")
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	if *root == "" {
+		return errors.New("rebuild requires -repo")
+	}
+	repo, err := openRepository(*root)
+	if err != nil {
+		return err
+	}
+	var report any
+	if *receiptsDir != "" {
+		report, err = repo.RebuildFromReceipts(*receiptsDir)
+	} else {
+		report, err = repo.RebuildFromReceipts()
+	}
+	if err != nil {
+		return err
+	}
+	return printJSON(report)
 }
 
 func printJSON(value any) error {

@@ -38,10 +38,11 @@ type Snapshot struct {
 }
 
 type Ledger struct {
-	path  string
-	clock Clock
-	mu    sync.Mutex
-	state Snapshot
+	path        string
+	clock       Clock
+	mu          sync.Mutex
+	state       Snapshot
+	receiptHook ReceiptHook
 }
 
 func Open(path string, clock Clock) (*Ledger, error) {
