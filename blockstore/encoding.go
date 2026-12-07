@@ -89,6 +89,33 @@ func Decode(encoded []byte, expected ID) ([]byte, Metadata, error) {
 	return plain, meta, nil
 }
 
+// DecodeAny dispatches on the persisted magic so a loose store can serve both
+// current CQB2 blocks and historical CQB1 blocks. Every format is validated
+// with its own identity contract: CQB1 verifies length, stored CRC and the
+// plaintext SHA-256 against expected; CQB2 runs the full header/CRC/payload
+// chain in Decode.
+func DecodeAny(encoded []byte, expected ID) ([]byte, Metadata, error) {
+	if len(encoded) >= len(legacyMagic) && bytes.Equal(encoded[:len(legacyMagic)], legacyMagic[:]) {
+		plain, err := DecodeV1(encoded, expected)
+		if err != nil {
+			return nil, Metadata{}, err
+		}
+		meta := Metadata{
+			ID:           Sum(plain),
+			Version:      1,
+			Codec:        CodecRaw,
+			PlainLength:  int64(len(plain)),
+			StoredLength: int64(len(encoded) - 16),
+			StoredCRC32:  binary.BigEndian.Uint32(encoded[12:16]),
+		}
+		if expected != "" {
+			meta.ID = expected
+		}
+		return plain, meta, nil
+	}
+	return Decode(encoded, expected)
+}
+
 func decodePayload(stored []byte, codec Codec) ([]byte, error) {
 	switch codec {
 	case CodecRaw:

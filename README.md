@@ -9,6 +9,7 @@ go run ./cmd/contentquilt put -repo /tmp/cq -key alpha -input sample.bin
 go run ./cmd/contentquilt stat -repo /tmp/cq -key alpha
 go run ./cmd/contentquilt get -repo /tmp/cq -key alpha -output restored.bin
 go run ./cmd/contentquilt pack -repo /tmp/cq -name backup-1
+go run ./cmd/contentquilt migrate -repo /tmp/cq -name cqb1-legacy
 go run ./cmd/contentquilt gc -repo /tmp/cq
 ```
 
@@ -17,7 +18,7 @@ go run ./cmd/contentquilt gc -repo /tmp/cq
 ## 目录
 
 - `chunker`：fixed-v1 与 gear-v2 边界合同。
-- `blockstore`：块编码、loose store、pack 与索引重建。
+- `blockstore`：块编码、loose store、pack 与索引重建、CQB1→CQB2 可恢复迁移与位置目录。
 - `manifest`：不可变对象代、current pointer 与墓碑。
 - `readpath`：固定代范围读、主备互换和来源回执。
 - `refs`：引用计数、读租约和 epoch-bound GC。
@@ -32,12 +33,26 @@ go run ./cmd/contentquilt gc -repo /tmp/cq
 
 对象清单保存 chunk profile、profile ID、连续块序、前代和根摘要。current pointer 只决定新 reader 打开的代，不改变旧代清单。pack 索引可从 pack 字节扫描重建；重复 ID 若物理记录范围冲突会拒绝重建。
 
+## CQB1 → CQB2 在线迁移
+
+`contentquilt migrate`（库入口 `Repository.Migrate` / `blockstore.MigrateLegacyV1`）把历史 CQB1 loose 块收进同一个 CQB2 pack，全程不持全局锁，`put` 与读路径照常服务。每个块严格按 CQB1 合同（魔数、明文长度、存储 CRC32、明文 SHA-256 身份）用 `DecodeV1` 验明正身后才编码为 CQB2 记录；CQB1 loose 文件也能被 `Store.Get` 经 `DecodeAny` 直接读取，因此切换前的混版读取不受影响。
+
+迁移按四个有持久屏障的阶段推进，进度写在 `data/migrations/<name>.json` 逐块确认日志里：
+
+1. **验证**：扫描 `data/blocks/` 下带 CQB1 魔数的 loose 文件，逐块验证并记录 `verified`；任一坏块中止且不发布 pack。
+2. **写 pack**：按块 ID 排序确定性写出 `packs/<name>.cqpack`（临时文件 + fsync + 原子 rename），随后原子写完整索引 `<pack>.index.json`，并把每条记录的偏移/长度/`packed` 写入日志。
+3. **切换**：pack 与完整索引持久后，才把 loose 来源与 pack 位置登记进 `data/locations.json`（`LocationCatalog`，同名位置合并而非叠加），并把 pack 原子加入在读 `Reader` 的来源快照；此后新打开的仓（包括进程重启后的 `Open`）会按目录自动挂载已登记 pack。
+4. **删旧**：删除每个 CQB1 loose 前再从 pack 读回并核验身份，并经过删除闸门——仓储层默认闸门拒绝删除仍被未过期引用租约（`refs` lease / `PinObject`）覆盖的块；`Store.Delete` 走普通 `blockstore.Hook.BeforeBlockDelete` 失败边界。删除成功才把日志记录置为 `deleted`。
+
+中断后用同一 `-name` 重开即从日志的已确认记录继续：已持久的 pack 会经 `RebuildPackIndex` 扫描并与日志范围逐字段比对，一致才复用；删除阶段逐块断点续删。重复运行同一迁移得到相同 pack 路径与相同记录偏移，目录中每个块只有一个 pack 位置，不会产生冲突位置。迁移只做物理搬迁：不写清单、不动引用账，对象代、块 ID、引用计数和逐字节读取结果在迁移前后完全一致。`-keep-loose` 可只切换不删除；租约未释放的块会留在 `retained` 中，释放后再次运行同一命令即完成删除。
+
 ## 验证
 
 ```bash
 go test ./...
 go test -race ./...
 go test ./... -run 'TestReplacePinnedRead|TestStaleGCPlan|TestPackFallback'
+go test ./... -run TestCQ20 -v
 go test ./... -bench BenchmarkLocalizedReplacement -benchmem
 ```
 

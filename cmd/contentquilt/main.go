@@ -9,6 +9,7 @@ import (
 	"os"
 
 	"contentquilt"
+	"contentquilt/blockstore"
 	"contentquilt/manifest"
 )
 
@@ -36,13 +37,15 @@ func run(args []string) error {
 		return gc(args[1:])
 	case "pack":
 		return pack(args[1:])
+	case "migrate":
+		return migrate(args[1:])
 	default:
 		return usage()
 	}
 }
 
 func usage() error {
-	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack> [options]")
+	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack|migrate> [options]")
 }
 
 func openRepository(root string) (*contentquilt.Repository, error) {
@@ -192,6 +195,42 @@ func pack(args []string) error {
 		Path  string `json:"path"`
 		Index any    `json:"index"`
 	}{path, index})
+}
+
+func migrate(args []string) error {
+	set := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	root := set.String("repo", "", "repository path")
+	name := set.String("name", contentquilt.DefaultMigrationName, "migration/pack name (resume identity)")
+	codecName := set.String("codec", "zlib", "CQB2 record codec: zlib|raw")
+	keepLoose := set.Bool("keep-loose", false, "keep CQB1 loose blocks after switching (do not delete)")
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	if *root == "" {
+		return errors.New("migrate requires -repo")
+	}
+	var codec blockstore.Codec
+	switch *codecName {
+	case "zlib":
+		codec = blockstore.CodecZlib
+	case "raw":
+		codec = blockstore.CodecRaw
+	default:
+		return fmt.Errorf("unknown codec %q (want zlib or raw)", *codecName)
+	}
+	repo, err := openRepository(*root)
+	if err != nil {
+		return err
+	}
+	receipt, err := repo.Migrate(contentquilt.MigrateOptions{
+		Name:      *name,
+		Codec:     codec,
+		KeepLoose: *keepLoose,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(receipt)
 }
 
 func printJSON(value any) error {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"contentquilt/blockstore"
@@ -20,6 +21,11 @@ type Options struct {
 	Chunking chunker.Config
 	Codec    blockstore.Codec
 	Clock    refs.Clock
+	// BlockHook, when set, is passed to the loose block store so native tests
+	// can inject deterministic rename/delete failure boundaries. Hook is an
+	// alias accepted for the same purpose.
+	BlockHook blockstore.Hook
+	Hook      blockstore.Hook
 }
 
 func DefaultOptions() Options {
@@ -27,12 +33,15 @@ func DefaultOptions() Options {
 }
 
 type Repository struct {
-	root      string
-	options   Options
-	blocks    *blockstore.Store
-	manifests *manifest.Store
-	refs      *refs.Ledger
-	reader    *readpath.Reader
+	root        string
+	options     Options
+	blocks      *blockstore.Store
+	manifests   *manifest.Store
+	refs        *refs.Ledger
+	locations   *blockstore.LocationCatalog
+	reader      *readpath.Reader
+	readerMu    sync.RWMutex
+	packSources []readpath.Source
 }
 
 func Open(root string, options Options) (*Repository, error) {
@@ -42,10 +51,18 @@ func Open(root string, options Options) (*Repository, error) {
 	if options.Clock == nil {
 		options.Clock = refs.RealClock{}
 	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return nil, err
 	}
-	blocks, err := blockstore.Open(filepath.Join(root, "data"), nil)
+	blockHook := options.BlockHook
+	if blockHook == nil {
+		blockHook = options.Hook
+	}
+	blocks, err := blockstore.Open(filepath.Join(root, "data"), blockHook)
 	if err != nil {
 		return nil, err
 	}
@@ -57,11 +74,50 @@ func Open(root string, options Options) (*Repository, error) {
 	if err != nil {
 		return nil, err
 	}
-	reader, err := readpath.New(manifests, []readpath.Source{blocks}, nil)
+	locations, err := blockstore.OpenLocationCatalog(filepath.Join(root, "data", "locations.json"))
 	if err != nil {
 		return nil, err
 	}
-	return &Repository{root: root, options: options, blocks: blocks, manifests: manifests, refs: ledger, reader: reader}, nil
+	repo := &Repository{
+		root:      root,
+		options:   options,
+		blocks:    blocks,
+		manifests: manifests,
+		refs:      ledger,
+		locations: locations,
+	}
+	// Packs registered by completed (or durable-switch) migrations survive a
+	// process restart: attach every non-quarantined catalog pack ahead of any
+	// new read. The loose store stays first so current CQB2 writes read direct.
+	sources := []readpath.Source{blocks}
+	attachedPacks := make(map[string]struct{})
+	for _, locs := range locations.Snapshot().Blocks {
+		for _, location := range locs {
+			if location.Kind != blockstore.LocationPack || location.Quarantined {
+				continue
+			}
+			key := location.PackPath
+			if key == "" {
+				key = location.Name
+			}
+			if _, seen := attachedPacks[key]; seen {
+				continue
+			}
+			attachedPacks[key] = struct{}{}
+			pack, packErr := blockstore.OpenPack(location.PackPath, location.IndexPath)
+			if packErr != nil {
+				return nil, fmt.Errorf("attach registered pack %s: %w", location.Name, packErr)
+			}
+			sources = append(sources, pack)
+			repo.packSources = append(repo.packSources, pack)
+		}
+	}
+	reader, err := readpath.New(manifests, sources, nil)
+	if err != nil {
+		return nil, err
+	}
+	repo.reader = reader
+	return repo, nil
 }
 
 type PutOptions struct {
@@ -184,13 +240,33 @@ func (r *Repository) AddPackFallback(path, indexPath string) error {
 	if err != nil {
 		return err
 	}
-	reader, err := readpath.New(r.manifests, []readpath.Source{r.blocks, pack}, nil)
-	if err != nil {
-		return err
-	}
-	r.reader = reader
-	return nil
+	return r.attachPackSource(pack)
 }
+
+// attachPackSource adds a pack to the live read source list exactly once by
+// source name and atomically swaps the Reader's snapshot. Existing handles keep
+// using the same Reader and pick up the new source on their next block lookup.
+func (r *Repository) attachPackSource(pack *blockstore.PackSource) error {
+	r.readerMu.Lock()
+	defer r.readerMu.Unlock()
+	for _, existing := range r.packSources {
+		if existing.Name() == pack.Name() {
+			return r.reader.ReplaceSources(r.readSourcesLocked()...)
+		}
+	}
+	r.packSources = append(r.packSources, pack)
+	return r.reader.ReplaceSources(r.readSourcesLocked()...)
+}
+
+func (r *Repository) readSourcesLocked() []readpath.Source {
+	sources := make([]readpath.Source, 0, 1+len(r.packSources))
+	sources = append(sources, r.blocks)
+	sources = append(sources, r.packSources...)
+	return sources
+}
+
+// LocationCatalog exposes the durable physical-location registry.
+func (r *Repository) LocationCatalog() *blockstore.LocationCatalog { return r.locations }
 
 func (r *Repository) Collect() (refs.SweepReceipt, error) {
 	ids, err := r.blocks.IDs()

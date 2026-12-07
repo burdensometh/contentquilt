@@ -62,7 +62,7 @@ func (s *Store) Put(data []byte, codec Codec) (Receipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if existing, readErr := os.ReadFile(path); readErr == nil {
-		if _, _, decodeErr := Decode(existing, meta.ID); decodeErr != nil {
+		if _, _, decodeErr := DecodeAny(existing, meta.ID); decodeErr != nil {
 			return Receipt{}, fmt.Errorf("existing block invalid: %w", decodeErr)
 		}
 		return Receipt{Metadata: meta, Created: false, Path: path}, nil
@@ -100,7 +100,7 @@ func (s *Store) Put(data []byte, codec Codec) (Receipt, error) {
 		if _, statErr := os.Stat(path); statErr == nil {
 			existing, readErr := os.ReadFile(path)
 			if readErr == nil {
-				if _, _, decodeErr := Decode(existing, meta.ID); decodeErr == nil {
+				if _, _, decodeErr := DecodeAny(existing, meta.ID); decodeErr == nil {
 					return Receipt{Metadata: meta, Created: false, Path: path}, nil
 				}
 			}
@@ -125,7 +125,7 @@ func (s *Store) Get(id ID) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	plain, _, err := Decode(encoded, id)
+	plain, _, err := DecodeAny(encoded, id)
 	return plain, err
 }
 
@@ -141,7 +141,7 @@ func (s *Store) Inspect(id ID) (Metadata, error) {
 	if err != nil {
 		return Metadata{}, err
 	}
-	_, meta, err := Decode(encoded, id)
+	_, meta, err := DecodeAny(encoded, id)
 	return meta, err
 }
 

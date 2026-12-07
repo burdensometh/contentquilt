@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"contentquilt/blockstore"
@@ -54,6 +55,7 @@ type Catalog interface {
 
 type Reader struct {
 	catalog Catalog
+	srcMu   sync.RWMutex
 	sources []Source
 	hook    Hook
 }
@@ -74,6 +76,33 @@ func New(catalog Catalog, sources []Source, hook Hook) (*Reader, error) {
 		hook = NoopHook{}
 	}
 	return &Reader{catalog: catalog, sources: append([]Source(nil), sources...), hook: hook}, nil
+}
+
+// ReplaceSources atomically swaps the ordered block-source list used by every
+// subsequent read. Handles already opened against this Reader keep using the
+// same Reader; each block lookup takes a fresh snapshot, so a migration switch
+// takes effect for active handles without restarting readers.
+func (r *Reader) ReplaceSources(sources ...Source) error {
+	if len(sources) == 0 {
+		return errors.New("at least one block source is required")
+	}
+	copied := make([]Source, 0, len(sources))
+	for _, source := range sources {
+		if source == nil {
+			return errors.New("nil block source")
+		}
+		copied = append(copied, source)
+	}
+	r.srcMu.Lock()
+	r.sources = copied
+	r.srcMu.Unlock()
+	return nil
+}
+
+func (r *Reader) snapshotSources() []Source {
+	r.srcMu.RLock()
+	defer r.srcMu.RUnlock()
+	return append([]Source(nil), r.sources...)
 }
 
 func (r *Reader) Open(key string, generation manifest.Generation) (*Handle, error) {
@@ -138,7 +167,7 @@ func (h *Handle) ReadRange(offset, length int64) ([]byte, Receipt, error) {
 func (r *Reader) readBlock(id blockstore.ID) ([]byte, []Attempt, error) {
 	var attempts []Attempt
 	var failures []error
-	for index, source := range r.sources {
+	for index, source := range r.snapshotSources() {
 		plain, err := source.Get(id)
 		if err == nil {
 			attempts = append(attempts, Attempt{Source: source.Name(), BlockID: id, Success: true})
