@@ -20,6 +20,12 @@ type Options struct {
 	Chunking chunker.Config
 	Codec    blockstore.Codec
 	Clock    refs.Clock
+	// ReadHook, when set, is invoked by the read path before each block that
+	// overlaps a ranged read. Native tests use it to inject deterministic
+	// replace/GC interleavings; production callers leave it nil.
+	ReadHook readpath.Hook
+	// Hook is the short-name alias for ReadHook.
+	Hook readpath.Hook
 }
 
 func DefaultOptions() Options {
@@ -57,7 +63,11 @@ func Open(root string, options Options) (*Repository, error) {
 	if err != nil {
 		return nil, err
 	}
-	reader, err := readpath.New(manifests, []readpath.Source{blocks}, nil)
+	readHook := options.ReadHook
+	if readHook == nil {
+		readHook = options.Hook
+	}
+	reader, err := readpath.New(manifests, []readpath.Source{blocks}, readHook)
 	if err != nil {
 		return nil, err
 	}

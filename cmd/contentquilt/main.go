@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"contentquilt"
 	"contentquilt/manifest"
@@ -28,6 +29,8 @@ func run(args []string) error {
 		return put(args[1:])
 	case "get":
 		return get(args[1:])
+	case "download":
+		return download(args[1:])
 	case "stat":
 		return stat(args[1:])
 	case "delete":
@@ -42,7 +45,7 @@ func run(args []string) error {
 }
 
 func usage() error {
-	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack> [options]")
+	return errors.New("usage: contentquilt <put|get|download|stat|delete|gc|pack> [options]")
 }
 
 func openRepository(root string) (*contentquilt.Repository, error) {
@@ -116,6 +119,44 @@ func get(args []string) error {
 	}
 	_, err = handle.WriteFileAtomic(*output, *offset, *length)
 	return err
+}
+
+// download implements the generation-admitted, lease-pinned logical range
+// download: the recorded -generation must still be the current pointer
+// generation or the request is rejected and -output is left untouched.
+func download(args []string) error {
+	set := flag.NewFlagSet("download", flag.ContinueOnError)
+	root := set.String("repo", "", "repository path")
+	key := set.String("key", "", "object key")
+	generation := set.String("generation", "", "generation recorded before download")
+	output := set.String("output", "", "destination file")
+	offset := set.Int64("offset", 0, "range start in object logical bytes")
+	length := set.Int64("length", -1, "range length in logical bytes; -1 means to end")
+	leaseID := set.String("lease-id", "", "durable read lease id (generated when empty)")
+	ttl := set.Duration("ttl", time.Hour, "read lease TTL")
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	if *root == "" || *key == "" || *generation == "" || *output == "" {
+		return errors.New("download requires -repo, -key, -generation and -output")
+	}
+	repo, err := openRepository(*root)
+	if err != nil {
+		return err
+	}
+	receipt, err := repo.DownloadRangeDetailed(contentquilt.DownloadRequest{
+		Key:        *key,
+		Generation: manifest.Generation(*generation),
+		Offset:     *offset,
+		Length:     *length,
+		Output:     *output,
+		LeaseID:    *leaseID,
+		TTL:        *ttl,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(receipt)
 }
 
 func stat(args []string) error {

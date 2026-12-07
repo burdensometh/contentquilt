@@ -87,6 +87,15 @@ func (r *Reader) Open(key string, generation manifest.Generation) (*Handle, erro
 	return &Handle{reader: r, object: object}, nil
 }
 
+// SetHook replaces the per-block interleave hook. It is intended for native
+// tests that wire a deterministic failure/replace schedule after the reader
+// has been constructed (for example after adding a pack source).
+func (r *Reader) SetHook(hook Hook) {
+	if hook != nil {
+		r.hook = hook
+	}
+}
+
 type Handle struct {
 	reader *Reader
 	object manifest.Object

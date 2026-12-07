@@ -8,11 +8,13 @@ ContentQuilt 是一个小而完整的内容定义分块对象仓。它用 Gear �
 go run ./cmd/contentquilt put -repo /tmp/cq -key alpha -input sample.bin
 go run ./cmd/contentquilt stat -repo /tmp/cq -key alpha
 go run ./cmd/contentquilt get -repo /tmp/cq -key alpha -output restored.bin
+gen=$(go run ./cmd/contentquilt stat -repo /tmp/cq -key alpha | python3 -c 'import json,sys;print(json.load(sys.stdin)["generation"])')
+go run ./cmd/contentquilt download -repo /tmp/cq -key alpha -generation "$gen" -offset 1024 -length 4096 -output range.bin
 go run ./cmd/contentquilt pack -repo /tmp/cq -name backup-1
 go run ./cmd/contentquilt gc -repo /tmp/cq
 ```
 
-`put` 在块全部持久化后写不可变清单，再原子替换 current pointer。`get` 打开时固定对象代；向文件输出时先完整读到临时文件，失败不会覆盖旧目标。`pack` 逐块重新校验后生成不可变 pack，并最后发布 JSON 索引。`gc` 的计划绑定引用账 epoch，计划和执行之间若对象重新引用、租约变化或账本重建，旧计划会被拒绝。
+`put` 在块全部持久化后写不可变清单，再原子替换 current pointer。`get` 打开时固定对象代；向文件输出时先完整读到临时文件，失败不会覆盖旧目标。`download` 面向“客户端下载前已记录对象代”的跨块范围读取：先比对 current pointer，只有 current 仍是记录代才接纳；冲突返回包裹 `manifest.ErrConflict` 的错误且目标文件原样不动。接纳后立即以读租约钉住该代的全部块，再按对象逻辑字节计算 `[offset, offset+length)` 边界并跨 chunk 组装；即使读取途中同名对象被替换并触发 GC，输出仍全部来自已接纳代。loose 读取失败按失败分类切换 pack，同一段字节不变，回执 `attempts` 保留每次真实来源与失败类别。`pack` 逐块重新校验后生成不可变 pack，并最后发布 JSON 索引。`gc` 的计划绑定引用账 epoch，计划和执行之间若对象重新引用、租约变化或账本重建，旧计划会被拒绝。
 
 ## 目录
 
