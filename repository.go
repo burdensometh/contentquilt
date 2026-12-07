@@ -11,10 +11,15 @@ import (
 
 	"contentquilt/blockstore"
 	"contentquilt/chunker"
+	"contentquilt/history"
 	"contentquilt/manifest"
 	"contentquilt/readpath"
 	"contentquilt/refs"
 )
+
+// ErrReadOnlyReplica is returned when a normal mutation targets a key that
+// was registered as a read-only historical replica.
+var ErrReadOnlyReplica = errors.New("object key is a read-only historical replica")
 
 type Options struct {
 	Chunking chunker.Config
@@ -33,6 +38,7 @@ type Repository struct {
 	manifests *manifest.Store
 	refs      *refs.Ledger
 	reader    *readpath.Reader
+	history   *history.Registry
 }
 
 func Open(root string, options Options) (*Repository, error) {
@@ -57,11 +63,15 @@ func Open(root string, options Options) (*Repository, error) {
 	if err != nil {
 		return nil, err
 	}
+	historyRegistry, err := history.OpenRegistry(filepath.Join(root, "imports", "registry.json"))
+	if err != nil {
+		return nil, err
+	}
 	reader, err := readpath.New(manifests, []readpath.Source{blocks}, nil)
 	if err != nil {
 		return nil, err
 	}
-	return &Repository{root: root, options: options, blocks: blocks, manifests: manifests, refs: ledger, reader: reader}, nil
+	return &Repository{root: root, options: options, blocks: blocks, manifests: manifests, refs: ledger, reader: reader, history: historyRegistry}, nil
 }
 
 type PutOptions struct {
@@ -92,6 +102,9 @@ func (r *Repository) Put(key string, input io.Reader, options PutOptions) (PutRe
 		oldObject = &object
 	} else if !errors.Is(err, manifest.ErrNotFound) {
 		return PutReceipt{}, err
+	}
+	if oldObject != nil && oldObject.ReadOnly {
+		return PutReceipt{}, fmt.Errorf("%w: %q", ErrReadOnlyReplica, key)
 	}
 	splitter, err := chunker.New(input, r.options.Chunking)
 	if err != nil {
@@ -140,6 +153,9 @@ func (r *Repository) Delete(key string, expected manifest.Generation) (manifest.
 	if err != nil {
 		return manifest.PublishReceipt{}, err
 	}
+	if old.ReadOnly {
+		return manifest.PublishReceipt{}, fmt.Errorf("%w: %q", ErrReadOnlyReplica, key)
+	}
 	if expected != "" && old.Generation != expected {
 		return manifest.PublishReceipt{}, manifest.ErrConflict
 	}
@@ -174,10 +190,12 @@ func (r *Repository) PinObject(key string, generation manifest.Generation, lease
 	return handle, func() error { return r.refs.Release(leaseID) }, nil
 }
 
-func (r *Repository) Blocks() *blockstore.Store  { return r.blocks }
-func (r *Repository) Manifests() *manifest.Store { return r.manifests }
-func (r *Repository) References() *refs.Ledger   { return r.refs }
-func (r *Repository) Reader() *readpath.Reader   { return r.reader }
+func (r *Repository) Blocks() *blockstore.Store          { return r.blocks }
+func (r *Repository) Manifests() *manifest.Store         { return r.manifests }
+func (r *Repository) References() *refs.Ledger           { return r.refs }
+func (r *Repository) Reader() *readpath.Reader           { return r.reader }
+func (r *Repository) HistoryRegistry() *history.Registry { return r.history }
+func (r *Repository) Root() string                       { return r.root }
 
 func (r *Repository) AddPackFallback(path, indexPath string) error {
 	pack, err := blockstore.OpenPack(path, indexPath)

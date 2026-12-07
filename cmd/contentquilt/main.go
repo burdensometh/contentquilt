@@ -36,13 +36,15 @@ func run(args []string) error {
 		return gc(args[1:])
 	case "pack":
 		return pack(args[1:])
+	case "import-history", "import-historical", "import", "register-replica", "restore-history":
+		return importHistory(args[1:])
 	default:
 		return usage()
 	}
 }
 
 func usage() error {
-	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack> [options]")
+	return errors.New("usage: contentquilt <put|get|stat|delete|gc|pack|import-history> [options]")
 }
 
 func openRepository(root string) (*contentquilt.Repository, error) {
@@ -198,4 +200,51 @@ func printJSON(value any) error {
 	encoder := json.NewEncoder(os.Stdout)
 	encoder.SetIndent("", "  ")
 	return encoder.Encode(value)
+}
+
+// importHistory registers an externally retained historical object list as a
+// read-only replica under -key. The list is a JSON document in the
+// contentquilt.history-list/v1 contract (or the shipped CQB1 sample wrapper).
+func importHistory(args []string) error {
+	set := flag.NewFlagSet("import-history", flag.ContinueOnError)
+	root := set.String("repo", "", "repository path")
+	key := set.String("key", "", "destination replica object key")
+	listPath := set.String("list", "", "historical list JSON path, or - for stdin")
+	manifestPath := set.String("manifest", "", "alias of -list")
+	inputPath := set.String("input", "", "alias of -list")
+	filePath := set.String("file", "", "alias of -list")
+	idempotencyKey := set.String("idempotency-key", "", "optional explicit idempotency key")
+	verifyOnly := set.Bool("verify-only", false, "prove blocks only; do not publish the replica")
+	if err := set.Parse(args); err != nil {
+		return err
+	}
+	path := *listPath
+	if path == "" {
+		switch {
+		case *manifestPath != "":
+			path = *manifestPath
+		case *inputPath != "":
+			path = *inputPath
+		case *filePath != "":
+			path = *filePath
+		}
+	}
+	if *root == "" || *key == "" || path == "" {
+		return errors.New("import-history requires -repo, -key and -list (use -list - for stdin)")
+	}
+	repo, err := openRepository(*root)
+	if err != nil {
+		return err
+	}
+	options := contentquilt.ImportHistoryOptions{IdempotencyKey: *idempotencyKey, VerifyOnly: *verifyOnly}
+	var receipt contentquilt.ImportHistoryReceipt
+	if path == "-" {
+		receipt, err = repo.ImportHistoryReader(*key, os.Stdin, options)
+	} else {
+		receipt, err = repo.ImportHistoryFile(*key, path, options)
+	}
+	if err != nil {
+		return err
+	}
+	return printJSON(receipt)
 }

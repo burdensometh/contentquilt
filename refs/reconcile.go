@@ -28,6 +28,7 @@ func (l *Ledger) Reconcile(current []manifest.Object, lookup func(string, manife
 	l.dropExpiredLocked()
 	report := ReconcileReport{BeforeEpoch: l.state.Epoch, AfterEpoch: l.state.Epoch, Applied: apply}
 	derived := make(map[blockstore.ID]int64)
+	holders := make(map[blockstore.ID]map[string]int64)
 	currentGenerations := make(map[string]manifest.Generation)
 	for _, object := range current {
 		currentGenerations[object.Key] = object.Generation
@@ -36,6 +37,7 @@ func (l *Ledger) Reconcile(current []manifest.Object, lookup func(string, manife
 		}
 		for _, ref := range object.Chunks {
 			derived[ref.BlockID]++
+			adjustHolder(holders, ref.BlockID, object.Key, +1)
 		}
 	}
 	leasedGenerations := make(map[string]struct{})
@@ -53,6 +55,7 @@ func (l *Ledger) Reconcile(current []manifest.Object, lookup func(string, manife
 		}
 		for _, ref := range object.Chunks {
 			derived[ref.BlockID]++
+			adjustHolder(holders, ref.BlockID, object.Key, +1)
 		}
 		leasedGenerations[identity] = struct{}{}
 	}
@@ -72,6 +75,7 @@ func (l *Ledger) Reconcile(current []manifest.Object, lookup func(string, manife
 	if apply && len(report.Drift) > 0 {
 		next := cloneSnapshot(l.state)
 		next.Counts = derived
+		next.Holders = holders
 		next.Epoch++
 		next.UpdatedAt = l.clock.Now()
 		if err := l.persistSnapshot(next); err != nil {

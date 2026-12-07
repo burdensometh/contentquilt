@@ -37,6 +37,23 @@ type Object struct {
 	Chunks         []ChunkRef     `json:"chunks"`
 	Deleted        bool           `json:"deleted"`
 	Previous       Generation     `json:"previous,omitempty"`
+	// ReadOnly marks a registered replica (for example a historical-list import)
+	// that must not be replaced or deleted through the normal key mutation path.
+	// It is provenance metadata and is intentionally excluded from RootDigest so
+	// the content identity of the generation stays stable.
+	ReadOnly bool `json:"read_only,omitempty"`
+	// Origin records where a non-native generation came from. It is informational
+	// and excluded from RootDigest for the same reason as ReadOnly.
+	Origin *Origin `json:"origin,omitempty"`
+}
+
+// Origin describes the external provenance of a registered replica.
+type Origin struct {
+	Kind             string     `json:"kind"`                        // e.g. "historical-list"
+	SourceKey        string     `json:"source_key,omitempty"`        // key of the original object, if known
+	SourceGeneration Generation `json:"source_generation,omitempty"` // generation named by the external list
+	ImportID         string     `json:"import_id,omitempty"`         // stable external list identity
+	Fingerprint      string     `json:"fingerprint,omitempty"`       // canonical fingerprint of the list
 }
 
 func NewObject(key string, previous Generation, profile chunker.Config, chunks []ChunkRef, createdAt time.Time) (Object, error) {

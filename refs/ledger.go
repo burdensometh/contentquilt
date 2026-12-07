@@ -33,8 +33,13 @@ type Snapshot struct {
 	FormatVersion int                     `json:"format_version"`
 	Epoch         uint64                  `json:"epoch"`
 	Counts        map[blockstore.ID]int64 `json:"counts"`
-	Leases        map[string]Lease        `json:"leases"`
-	UpdatedAt     time.Time               `json:"updated_at"`
+	// Holders attributes every current-generation chunk reference to the object
+	// key that owns it. Counts is the sum over Holders plus leased generations;
+	// the split lets reclamation account for an imported replica reference and
+	// the original source reference independently.
+	Holders   map[blockstore.ID]map[string]int64 `json:"holders,omitempty"`
+	Leases    map[string]Lease                   `json:"leases"`
+	UpdatedAt time.Time                          `json:"updated_at"`
 }
 
 type Ledger struct {
@@ -51,7 +56,7 @@ func Open(path string, clock Clock) (*Ledger, error) {
 	ledger := &Ledger{path: path, clock: clock}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		ledger.state = Snapshot{FormatVersion: 2, Counts: make(map[blockstore.ID]int64), Leases: make(map[string]Lease), UpdatedAt: clock.Now()}
+		ledger.state = Snapshot{FormatVersion: 2, Counts: make(map[blockstore.ID]int64), Holders: make(map[blockstore.ID]map[string]int64), Leases: make(map[string]Lease), UpdatedAt: clock.Now()}
 		if err := ledger.persist(); err != nil {
 			return nil, err
 		}
@@ -69,6 +74,9 @@ func Open(path string, clock Clock) (*Ledger, error) {
 	if ledger.state.Counts == nil {
 		ledger.state.Counts = make(map[blockstore.ID]int64)
 	}
+	if ledger.state.Holders == nil {
+		ledger.state.Holders = make(map[blockstore.ID]map[string]int64)
+	}
 	if ledger.state.Leases == nil {
 		ledger.state.Leases = make(map[string]Lease)
 	}
@@ -83,21 +91,29 @@ func (l *Ledger) Snapshot() Snapshot {
 	return cloneSnapshot(l.state)
 }
 
+// ApplyPublish moves the ledger from one published generation to the next.
+// The aggregate Counts drive GC; Holders keeps the per-key split so references
+// contributed by an imported replica are accounted separately from the source.
 func (l *Ledger) ApplyPublish(oldObject *manifest.Object, newObject manifest.Object) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	next := cloneSnapshot(l.state)
+	if next.Holders == nil {
+		next.Holders = make(map[blockstore.ID]map[string]int64)
+	}
 	if oldObject != nil && !oldObject.Deleted {
 		for _, ref := range oldObject.Chunks {
 			next.Counts[ref.BlockID]--
 			if next.Counts[ref.BlockID] < 0 {
 				return fmt.Errorf("negative reference count for %s", ref.BlockID)
 			}
+			adjustHolder(next.Holders, ref.BlockID, oldObject.Key, -1)
 		}
 	}
 	if !newObject.Deleted {
 		for _, ref := range newObject.Chunks {
 			next.Counts[ref.BlockID]++
+			adjustHolder(next.Holders, ref.BlockID, newObject.Key, +1)
 		}
 	}
 	next.Epoch++
@@ -109,18 +125,79 @@ func (l *Ledger) ApplyPublish(oldObject *manifest.Object, newObject manifest.Obj
 	return nil
 }
 
+// adjustHolder applies a per-key reference delta and drops empty buckets.
+func adjustHolder(holders map[blockstore.ID]map[string]int64, id blockstore.ID, key string, delta int64) {
+	if key == "" {
+		return
+	}
+	bucket := holders[id]
+	if bucket == nil {
+		if delta <= 0 {
+			return
+		}
+		bucket = make(map[string]int64)
+		holders[id] = bucket
+	}
+	bucket[key] += delta
+	if bucket[key] <= 0 {
+		delete(bucket, key)
+	}
+	if len(bucket) == 0 {
+		delete(holders, id)
+	}
+}
+
+// HolderCounts returns the per-key attribution of current-generation references
+// for one block. The returned map is a copy.
+func (l *Ledger) HolderCounts(id blockstore.ID) map[string]int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.dropExpiredLocked()
+	source := l.state.Holders[id]
+	if len(source) == 0 {
+		return map[string]int64{}
+	}
+	result := make(map[string]int64, len(source))
+	for key, count := range source {
+		result[key] = count
+	}
+	return result
+}
+
+// HoldersSnapshot returns a deep copy of the per-key reference attribution.
+func (l *Ledger) HoldersSnapshot() map[blockstore.ID]map[string]int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.dropExpiredLocked()
+	return cloneHolders(l.state.Holders)
+}
+
+func cloneHolders(source map[blockstore.ID]map[string]int64) map[blockstore.ID]map[string]int64 {
+	result := make(map[blockstore.ID]map[string]int64, len(source))
+	for id, bucket := range source {
+		copied := make(map[string]int64, len(bucket))
+		for key, count := range bucket {
+			copied[key] = count
+		}
+		result[id] = copied
+	}
+	return result
+}
+
 // Rebuild derives counts from the current object set plus live leases for noncurrent generations.
 func (l *Ledger) Rebuild(current []manifest.Object, leased map[manifest.Generation]manifest.Object) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	next := cloneSnapshot(l.state)
 	next.Counts = make(map[blockstore.ID]int64)
+	next.Holders = make(map[blockstore.ID]map[string]int64)
 	for _, object := range current {
 		if object.Deleted {
 			continue
 		}
 		for _, ref := range object.Chunks {
 			next.Counts[ref.BlockID]++
+			adjustHolder(next.Holders, ref.BlockID, object.Key, +1)
 		}
 	}
 	for generation, object := range leased {
@@ -129,6 +206,7 @@ func (l *Ledger) Rebuild(current []manifest.Object, leased map[manifest.Generati
 		}
 		for _, ref := range object.Chunks {
 			next.Counts[ref.BlockID]++
+			adjustHolder(next.Holders, ref.BlockID, object.Key, +1)
 		}
 	}
 	next.Epoch++
@@ -271,6 +349,7 @@ func cloneSnapshot(source Snapshot) Snapshot {
 	for id, count := range source.Counts {
 		result.Counts[id] = count
 	}
+	result.Holders = cloneHolders(source.Holders)
 	result.Leases = make(map[string]Lease, len(source.Leases))
 	for id, lease := range source.Leases {
 		lease.BlockIDs = append([]blockstore.ID(nil), lease.BlockIDs...)
